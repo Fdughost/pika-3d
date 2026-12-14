@@ -6,7 +6,7 @@
 }
 @font-face {
   font-family: "Noto Sans SC";
-  src: url(./lib/chinese.ttf);
+  src: url(./lib/chinese.ttf?v=9);
   font-weight: 400 500;
   font-display: swap;
 }
