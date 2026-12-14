@@ -1,6 +1,8 @@
 const get = id => document.getElementById(id)
 const stage = get('stage')
 const nav = document.querySelector('nav')
+const poster = get('poster')
+const status = get('status')
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value))
 const home = {
   body: {yaw: .55, pitch: .31, center: [88, 443, 68]},
@@ -38,7 +40,6 @@ function studio(pika, update) {
     panel.hidden = !open
     toggle.setAttribute('aria-expanded', String(open))
   }
-  toggle.hidden = false
   toggle.onclick = () => show(panel.hidden)
   document.addEventListener('keydown', event => {
     if (event.key === 'Escape' && !panel.hidden) {
@@ -93,14 +94,17 @@ function minimumHeight() {
   return 560+610*behind
 }
 
-function interact(draw, preview = false) {
+// Keep one set of pointer handlers across the preview-to-WebGL handoff.
+let redraw3D
+function interact() {
   const points = new Map()
   function setZoom(value) {
-    const max = preview ? 3 : fit() / minimumHeight()
+    const max = redraw3D ? fit() / minimumHeight() : 3
     zoom = clamp(value, .66, max)
     get('minus').disabled = zoom <= .66
     get('plus').disabled = zoom >= max
-    draw()
+    if (redraw3D) redraw3D()
+    else preview.play('loaf')
   }
   function select(next) {
     mode = next
@@ -113,7 +117,7 @@ function interact(draw, preview = false) {
     setZoom(1)
   }
   function turn(dx, dy) {
-    if (preview && mode === 'face' && dx) {
+    if (!redraw3D && mode === 'face' && dx) {
       select('body')
       view.yaw = home.face.yaw
     }
@@ -168,7 +172,9 @@ function interact(draw, preview = false) {
       keys[e.key]()
     }
   })
-  window.addEventListener('resize', () => setZoom(zoom))
+  window.addEventListener('resize', () => {
+    if (redraw3D && poster.hidden) setZoom(zoom)
+  })
   return select
 }
 
@@ -177,16 +183,26 @@ async function start() {
   const canvas = document.createElement('canvas')
   const context = canvas.getContext('webgl2', {antialias:true, alpha:true, preserveDrawingBuffer:true})
   if (!context) return orbitPreview()
-  const [THREE, { loadPika }] = await Promise.all([import('three'), import('./pika.js?v=8')])
+  const [THREE, { loadPika, loadWalk }] = await Promise.all([import('three'), import('./pika.js?v=9')])
   const renderer = new THREE.WebGLRenderer({canvas, context, alpha:true, antialias:true})
   const extension = context.getExtension('WEBGL_debug_renderer_info')
   const device = extension ? context.getParameter(extension.UNMASKED_RENDERER_WEBGL) : ''
   const software = /SwiftShader|llvmpipe|software/i.test(device)
+  // Only a walk deep link needs the standing mesh in parallel with the head.
+  let walkReady = false
+  let walkRequest
+  function fetchWalk() {
+    if (!walkRequest) {
+      walkRequest = loadWalk().catch(error => {
+        console.warn('Walking assets unavailable', error)
+        return null
+      })
+    }
+    return walkRequest
+  }
+  if (preview.selected === 'walk') fetchWalk()
   const pika = await loadPika()
   stage.append(canvas)
-  function reveal() {
-    get('poster').hidden = true
-  }
   const density = software ? .016 : matchMedia('(pointer:coarse)').matches ? .22 : .44
   const idle = get('idle')
   if (matchMedia('(prefers-reduced-motion: reduce)').matches) idle.checked = false
@@ -194,17 +210,49 @@ async function start() {
   let elapsed = 0
   let nextGesture = 'tail'
   let lost = false
-  const mark = buttons('behaviors', 'action', choose)
+  let pendingWalk
+  const mark = buttons('behaviors', 'action', requestAction)
+  async function requestAction(value, focus) {
+    if (value === 'walk' && !walkReady) {
+      clearTimeout(timer)
+      clearTimeout(idleTimer)
+      if (preview.selected !== 'walk') preview.play('walk')
+      poster.hidden = false
+      status.textContent = '正在加载走路模型…'
+      status.hidden = false
+      get('guide').hidden = nav.hidden = true
+      get('lighting').hidden = get('studio').hidden = true
+      // Ignore a late response if the user switched actions during the download.
+      const request = Symbol()
+      pendingWalk = request
+      const assets = await fetchWalk()
+      if (pendingWalk !== request) return
+      walkRequest = null
+      try {
+        if (assets) pika.attachWalk(assets)
+        walkReady = Boolean(assets)
+      } catch (error) {
+        console.warn('Walking rig unavailable', error)
+      }
+      if (!walkReady) {
+        status.textContent = '走路预览 · 点「走路」重试三维加载'
+        return
+      }
+    }
+    pendingWalk = null
+    choose(value)
+    if (value === 'walk' && (focus === 'fore' || focus === 'hind')) selectView(focus)
+  }
   function scheduleGesture() {
     clearTimeout(idleTimer)
-    if (!idle.checked || action !== 'loaf' || document.hidden || lost) return
+    if (!idle.checked || action !== 'loaf' || document.hidden || lost || pendingWalk) return
     idleTimer = setTimeout(() => {
       choose(nextGesture, true)
       nextGesture = nextGesture === 'tail' ? 'lick' : 'tail'
     }, 9500 + Math.random()*6700)
   }
   function choose(value, spontaneous = false) {
-    if (action === value && (value === 'walk' || value === 'shake')) return
+    if (action === value && poster.hidden && (value === 'walk' || value === 'shake')) return
     const changedPose = (value === 'walk') !== (action === 'walk')
     pika.transition(!changedPose && action !== 'loaf' && elapsed > 0 &&
       (!durations[action] || elapsed < durations[action]))
@@ -237,11 +285,25 @@ async function start() {
     if (action === 'walk' && (mode === 'body' || mode === 'face')) {
       camera.center = mode === 'body' ? [0,1170,-110] : [0,1745,1690]
     }
-    pika.render(renderer, camera, moving ? density : 1, software && !moving, reveal)
+    try {
+      pika.render(renderer, camera, moving ? density : 1, software && !moving)
+    } catch (error) {
+      console.error(error)
+      lost = true
+      clearTimeout(idleTimer)
+      orbitPreview()
+      preview.play(action)
+      return
+    }
+    if (!poster.hidden && !lost) {
+      poster.hidden = status.hidden = true
+      get('guide').hidden = nav.hidden = false
+      get('lighting').hidden = get('studio').hidden = false
+    }
   }
   function tick(now) {
     frame = null
-    if (lost || document.hidden) return
+    if (lost || document.hidden || pendingWalk) return
     // A compilation stall must not skip the whole tongue curl or a paw lift.
     const delta = (now - (lastFrame ?? now))/1000
     lastFrame = now
@@ -255,8 +317,9 @@ async function start() {
     const wind = Number(get('breeze').value)/100
     const blending = pika.animate(action, elapsed, wind, now/1000)
     draw(true)
+    if (lost) return
     if (action !== 'loaf' || wind > 0 || blending) frame = requestAnimationFrame(tick)
-    else timer = setTimeout(() => draw(false), 180)
+    else timer = setTimeout(() => draw(false), software ? 400 : 180)
   }
   function update() {
     clearTimeout(timer)
@@ -272,35 +335,31 @@ async function start() {
     lost = true
     clearTimeout(timer)
     clearTimeout(idleTimer)
-    get('poster').hidden = false
+    poster.hidden = false
+    status.hidden = false
+    status.textContent = '正在恢复三维画面…'
+    get('guide').hidden = true
     canvas.hidden = true
   })
   canvas.addEventListener('webglcontextrestored', () => {
     lost = false
     scheduleGesture()
     canvas.hidden = false
-    get('poster').hidden = true
     update()
   })
   pika.setLight(get('eyes').value)
-  get('lighting').hidden = false
   get('eyes').onchange = event => {
     pika.setLight(event.target.value)
     update()
   }
-  const selectView = interact(update)
+  redraw3D = () => {
+    if (pendingWalk) requestAction('loaf')
+    else update()
+  }
   studio(pika, update)
   const selected = preview.release()
-  if (selected === 'loaf') {
-    draw(false)
-    scheduleGesture()
-  } else {
-    choose(selected)
-    const focus = new URLSearchParams(window.location.search).get('view')
-    if (selected === 'walk' && (focus === 'fore' || focus === 'hind')) selectView(focus)
-  }
-  get('status').hidden = true
-  get('guide').hidden = nav.hidden = false
+  // Render the interactive frame first, then refine while idle.
+  await requestAction(selected, new URLSearchParams(window.location.search).get('view'))
 }
 
 if (document.fullscreenEnabled) {
@@ -316,31 +375,26 @@ if (document.fullscreenEnabled) {
 // Embedded browsers with WebGL disabled use cloud renders of the same mesh.
 function orbitPreview() {
   stage.querySelector('canvas')?.remove()
-  const poster = get('poster')
+  redraw3D = null
   poster.hidden = false
-  const views = Array.from({length:36}, (_,i) => {
-    const frame = new Image()
-    frame.src = './orbit/' + i + '.webp'
-    return frame
-  })
-  function paint() {
-    const index = Math.round((view.yaw-home.body.yaw)*18/Math.PI)
-    const image = mode === 'face' ? './face.jpg' : views[(index%36+36)%36].src
-    if (poster.getAttribute('src') !== image) poster.src = image
-    poster.style.transform = 'scale('+zoom+')'
-  }
-  preview.setRestPose(paint)
-  interact(() => preview.play('loaf'), true)
-  get('status').textContent = '兼容模式 · 拖拽返回趴卧环绕视角'
+  status.hidden = false
+  status.textContent = '兼容模式 · 拖拽返回趴卧环绕视角'
+  get('guide').hidden = true
+  get('fore').hidden = get('hind').hidden = true
+  get('lighting').hidden = get('studio').hidden = get('settings').hidden = true
+  buttons('behaviors', 'action', preview.play)
   nav.hidden = false
 }
 
 // Keep actions usable while the 3D assets load, including slow connections.
 // The same player remains active if WebGL is unavailable.
 function clipPlayer() {
-  const poster = get('poster')
-  const original = poster.src
-  let restPose = () => { poster.src = original }
+  function restPose() {
+    const index = Math.round((view.yaw-home.body.yaw)*18/Math.PI)
+    const image = mode === 'face' ? './face.jpg' : './orbit/' + (index%36+36)%36 + '.webp'
+    if (poster.getAttribute('src') !== image) poster.src = image
+    poster.style.transform = 'scale('+zoom+')'
+  }
   let selected = 'loaf'
   const clips = {
     walk:'./walk.webp?v=8', shake:'./shake.webp?v=8', tail:'./tail.webp?v=8', lick:'./lick.webp?v=8'
@@ -368,10 +422,7 @@ function clipPlayer() {
   if (Object.prototype.hasOwnProperty.call(clips, requested)) play(requested)
   return {
     play,
-    setRestPose(paint) {
-      restPose = paint
-      if (selected === 'loaf') paint()
-    },
+    get selected() { return selected },
     release() {
       clearTimeout(timer)
       poster.onload = null
@@ -381,6 +432,9 @@ function clipPlayer() {
 }
 
 const preview = clipPlayer()
+const selectView = interact()
+nav.hidden = false
+status.textContent = '三维加载中 · 可拖拽预览或切换动作'
 start().catch(error => {
   console.error(error)
   orbitPreview()

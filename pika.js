@@ -340,24 +340,23 @@ function makeDraftIndices(scene) {
   }
 }
 
+export function loadWalk() {
+  return Promise.all([new GLTFLoader().loadAsync('./walk.glb'), binary('./walk.bin')])
+}
+
 export async function loadPika() {
   const textures = new THREE.TextureLoader()
-  const [glb, day, night, buffer, roots, walk, walkingCoat, occlusion] = await Promise.all([
+  const [glb, day, night, buffer, roots, occlusion] = await Promise.all([
     new GLTFLoader().loadAsync('./base.glb'),
     textures.loadAsync('./day.jpg'),
     textures.loadAsync('./night.jpg'),
-    binary('./coat.bin'), binary('./roots.bin'),
-    new GLTFLoader().loadAsync('./walk.glb'), binary('./walk.bin'), binary('./mask-ao.bin')
+    binary('./coat.bin'), binary('./roots.bin'), binary('./mask-ao.bin')
   ])
   const motion = createMotion()
   const {sorted, sortedShape, sort} = coatSorter(buffer, roots)
   const draft = makeDraftIndices(glb.scene)
-  const draftWalk = makeDraftIndices(walk.scene)
   const fur = makeFur(sorted.buffer, sortedShape.buffer, motion.uniforms)
   const lightFur = makeFur(buffer, roots, motion.uniforms, 2)
-  const headFur = headCoat(buffer, roots, motion.uniforms)
-  const headCount = headFur.geometry.instanceCount
-  const walkingDensity = standingRig(walk.scene, walkingCoat, motion, makeFur)
   const light = {value:0}
   glaze(glb.scene.getObjectByName('Mask'), day, night, light, occlusion)
   const mantle = glb.scene.getObjectByName('Mantle')
@@ -367,7 +366,28 @@ export async function loadPika() {
   }
   const ground = shadow(motion)
   const scene = new THREE.Scene()
-  scene.add(glb.scene, ground, fur, lightFur, walk.scene, headFur, motion.tongue)
+  scene.add(glb.scene, ground, fur, lightFur, motion.tongue)
+  const standing = new THREE.Group()
+  standing.visible = false
+  scene.add(standing)
+  let updateWalk
+  function attachWalk([walk, walkingCoat]) {
+    const draftWalk = makeDraftIndices(walk.scene)
+    const headFur = headCoat(buffer, roots, motion.uniforms)
+    const headCount = headFur.geometry.instanceCount
+    const walkingDensity = standingRig(walk.scene, walkingCoat, motion, makeFur)
+    standing.add(walk.scene, headFur)
+    updateWalk = (density, coverage, pixelSize) => {
+      draftWalk(density < .04)
+      headFur.geometry.instanceCount = Math.ceil(headCount*density)
+      walkingDensity(density)
+      standing.traverse(mesh => {
+        if (!mesh.geometry?.isInstancedBufferGeometry) return
+        mesh.material.uniforms.coverage.value = coverage
+        mesh.material.uniforms.pixelSize.value = pixelSize
+      })
+    }
+  }
   const camera = new THREE.PerspectiveCamera(21, 1, 0.02, 20)
   const total = fur.geometry.instanceCount
   const batches = []
@@ -375,7 +395,7 @@ export async function loadPika() {
 
   // A CPU-backed WebGL context can take several seconds to draw all the
   // fibers. Yield between depth buckets so a drag can interrupt refinement.
-  function refine(renderer, pixelSize, onComplete) {
+  function refine(renderer, pixelSize) {
     if (!batches.length) {
       const size = 7200
       for (let i = 0; i < total; i += size) {
@@ -393,12 +413,11 @@ export async function loadPika() {
       renderer.render(mesh, camera)
       renderer.autoClear = true
       if (index < batches.length) nextBatch = requestAnimationFrame(paint)
-      else onComplete?.()
     }
     nextBatch = requestAnimationFrame(paint)
   }
 
-  function render(renderer, { yaw, pitch, height, center }, density = 1, progressive = false, onComplete) {
+  function render(renderer, { yaw, pitch, height, center }, density = 1, progressive = false) {
     cancelAnimationFrame(nextBatch)
     const { width, height: screen } = renderer.domElement
     camera.aspect = width / screen
@@ -408,19 +427,8 @@ export async function loadPika() {
     const coverage = Math.min(5, 1/Math.sqrt(density))
     lightFur.material.uniforms.coverage.value = coverage
     mantle.visible = tail.visible = !walking
-    headFur.visible = walk.scene.visible = walking
-    if (walking) {
-      draftWalk(density < .04)
-      headFur.geometry.instanceCount = Math.ceil(headCount*density)
-      walkingDensity(density)
-      walk.scene.traverse(mesh => {
-        if (!mesh.geometry?.isInstancedBufferGeometry) return
-        mesh.material.uniforms.coverage.value = coverage
-        mesh.material.uniforms.pixelSize.value = height/screen
-      })
-      headFur.material.uniforms.pixelSize.value = height/screen
-      headFur.material.uniforms.coverage.value = coverage
-    }
+    standing.visible = walking
+    if (walking) updateWalk(density, coverage, height/screen)
     fur.visible = !walking && density === 1 && !progressive
     draft(density < .12)
     lightFur.visible = !walking && !fur.visible
@@ -438,13 +446,12 @@ export async function loadPika() {
     lightFur.geometry.instanceCount = Math.ceil(total * (progressive ? .012 : density))
     ground.material.uniforms.intensity.value = THREE.MathUtils.smoothstep(pitch, -0.04, 0.09)
     renderer.render(scene, camera)
-    if (progressive && !walking) refine(renderer, height / screen, onComplete)
-    else onComplete?.()
+    if (progressive && !walking) refine(renderer, height / screen)
   }
   function setLight(state) {
     light.value = {day:1, room:0, night:-1}[state]
   }
-  return { render, scene, setLight, transition:motion.transition, animate:motion.update, environment:motion.environment }
+  return { render, scene, setLight, attachWalk, transition:motion.transition, animate:motion.update, environment:motion.environment }
 }
 
 async function binary(url) {
