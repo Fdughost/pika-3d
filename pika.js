@@ -1,6 +1,6 @@
 import * as THREE from 'three'
 import { GLTFLoader } from './lib/GLTFLoader.js'
-import { createMotion, attachSurface, standingRig, poseShader } from './motion.js?v=8'
+import { createMotion, attachSurface, standingRig, poseShader } from './motion.js?v=10'
 
 const scale = 0.00016
 
@@ -340,62 +340,85 @@ function makeDraftIndices(scene) {
   }
 }
 
-export function loadWalk() {
-  return Promise.all([new GLTFLoader().loadAsync('./walk.glb'), binary('./walk.bin')])
+// The startup meshes use the original UVs and the first 5% of each
+// priority-ordered coat. Keep the same strand counts on low-density devices.
+const quickFraction = .05
+
+function walkFiles(path) {
+  return Promise.all([new GLTFLoader().loadAsync(path+'walk.glb'), binary(path+'walk.bin')])
 }
 
-export async function loadPika() {
+function bodyFiles(path) {
   const textures = new THREE.TextureLoader()
-  const [glb, day, night, buffer, roots, occlusion] = await Promise.all([
-    new GLTFLoader().loadAsync('./base.glb'),
-    textures.loadAsync('./day.jpg'),
-    textures.loadAsync('./night.jpg'),
-    binary('./coat.bin'), binary('./roots.bin'), binary('./mask-ao.bin')
+  return Promise.all([
+    new GLTFLoader().loadAsync(path+'base.glb'),
+    textures.loadAsync(path+'day.jpg'),
+    textures.loadAsync(path+'night.jpg'),
+    binary(path+'coat.bin'), binary(path+'roots.bin'), binary(path+'mask-ao.bin')
   ])
-  const motion = createMotion()
+}
+
+async function firstLevel(load) {
+  try {
+    return {files:await load('./quick/'), fraction:quickFraction}
+  } catch (error) {
+    console.warn('Startup assets unavailable, loading full model', error)
+    return {files:await load('./'), fraction:1}
+  }
+}
+
+export function loadWalk() {
+  return firstLevel(walkFiles)
+}
+
+function disposeGroup(group) {
+  group.removeFromParent()
+  group.traverse(mesh => {
+    if (!mesh.isMesh) return
+    mesh.geometry.dispose()
+    mesh.material.map?.dispose()
+    mesh.material.dispose()
+  })
+}
+
+function buildWalk({files:[walk, coat], fraction}, motion) {
+  const group = walk.scene
+  const draft = fraction === 1 ? makeDraftIndices(group) : null
+  const selectDensity = standingRig(group, coat, motion, makeFur, fraction)
+  function prepare(density, pixelSize) {
+    draft?.(density < .04)
+    selectDensity(density)
+    const coverage = Math.min(5, 1/Math.sqrt(Math.min(density, fraction)))
+    group.traverse(mesh => {
+      if (!mesh.geometry?.isInstancedBufferGeometry) return
+      mesh.material.uniforms.coverage.value = coverage
+      mesh.material.uniforms.pixelSize.value = pixelSize
+    })
+  }
+  return {group, prepare, fraction}
+}
+
+function buildBody({files:[glb, day, night, buffer, roots, occlusion], fraction}, motion, light) {
   const {sorted, sortedShape, sort} = coatSorter(buffer, roots)
-  const draft = makeDraftIndices(glb.scene)
+  const draft = fraction === 1 ? makeDraftIndices(glb.scene) : null
   const fur = makeFur(sorted.buffer, sortedShape.buffer, motion.uniforms)
   const lightFur = makeFur(buffer, roots, motion.uniforms, 2)
-  const light = {value:0}
   glaze(glb.scene.getObjectByName('Mask'), day, night, light, occlusion)
   const mantle = glb.scene.getObjectByName('Mantle')
   const tail = glb.scene.getObjectByName('Plume')
   for (const mesh of glb.scene.children) {
     attachSurface(mesh, mesh === mantle ? 0 : mesh === tail ? 2 : 1, motion.uniforms)
   }
-  const ground = shadow(motion)
-  const scene = new THREE.Scene()
-  scene.add(glb.scene, ground, fur, lightFur, motion.tongue)
-  const standing = new THREE.Group()
-  standing.visible = false
-  scene.add(standing)
-  let updateWalk
-  function attachWalk([walk, walkingCoat]) {
-    const draftWalk = makeDraftIndices(walk.scene)
-    const headFur = headCoat(buffer, roots, motion.uniforms)
-    const headCount = headFur.geometry.instanceCount
-    const walkingDensity = standingRig(walk.scene, walkingCoat, motion, makeFur)
-    standing.add(walk.scene, headFur)
-    updateWalk = (density, coverage, pixelSize) => {
-      draftWalk(density < .04)
-      headFur.geometry.instanceCount = Math.ceil(headCount*density)
-      walkingDensity(density)
-      standing.traverse(mesh => {
-        if (!mesh.geometry?.isInstancedBufferGeometry) return
-        mesh.material.uniforms.coverage.value = coverage
-        mesh.material.uniforms.pixelSize.value = pixelSize
-      })
-    }
-  }
-  const camera = new THREE.PerspectiveCamera(21, 1, 0.02, 20)
+  const group = new THREE.Group()
+  group.add(glb.scene, fur, lightFur)
+  let headFur, headCount
   const total = fur.geometry.instanceCount
   const batches = []
   let nextBatch
 
   // A CPU-backed WebGL context can take several seconds to draw all the
   // fibers. Yield between depth buckets so a drag can interrupt refinement.
-  function refine(renderer, pixelSize) {
+  function refine(renderer, camera, pixelSize) {
     if (!batches.length) {
       const size = 7200
       for (let i = 0; i < total; i += size) {
@@ -417,36 +440,112 @@ export async function loadPika() {
     nextBatch = requestAnimationFrame(paint)
   }
 
-  function render(renderer, { yaw, pitch, height, center }, density = 1, progressive = false) {
+  function prepare(camera, density, pixelSize, progressive) {
     cancelAnimationFrame(nextBatch)
-    const { width, height: screen } = renderer.domElement
-    camera.aspect = width / screen
-    const distance = scale * height / (2 * Math.tan(camera.fov * Math.PI / 360))
-    camera.position.setFromSphericalCoords(distance, Math.PI / 2 - pitch, yaw)
+    density = Math.min(density, fraction)
     const walking = motion.uniforms.walking.value
     const coverage = Math.min(5, 1/Math.sqrt(density))
-    lightFur.material.uniforms.coverage.value = coverage
     mantle.visible = tail.visible = !walking
-    standing.visible = walking
-    if (walking) updateWalk(density, coverage, height/screen)
+    if (walking && !headFur) {
+      headFur = headCoat(buffer, roots, motion.uniforms)
+      headCount = headFur.geometry.instanceCount
+      group.add(headFur)
+    }
+    if (headFur) headFur.visible = walking
+    if (walking) {
+      headFur.geometry.instanceCount = Math.ceil(headCount * (density / fraction))
+      headFur.material.uniforms.coverage.value = coverage
+      headFur.material.uniforms.pixelSize.value = pixelSize
+    }
     fur.visible = !walking && density === 1 && !progressive
-    draft(density < .12)
+    draft?.(density < .12)
     lightFur.visible = !walking && !fur.visible
     if (!walking && density === 1 && sort(camera.position.clone().normalize())) {
       fur.geometry.attributes.root.data.needsUpdate = true
       fur.geometry.attributes.tint.data.needsUpdate = true
       fur.geometry.attributes.shape.needsUpdate = true
     }
+    fur.material.uniforms.pixelSize.value = pixelSize
+    lightFur.material.uniforms.pixelSize.value = pixelSize
+    lightFur.material.uniforms.coverage.value = coverage
+    lightFur.geometry.instanceCount = Math.ceil(total * (progressive ? .012 : density/fraction))
+  }
+  function dispose() {
+    cancelAnimationFrame(nextBatch)
+    disposeGroup(group)
+    day.dispose()
+    night.dispose()
+  }
+  return {group, prepare, refine, fraction, dispose}
+}
+
+export async function loadPika(update) {
+  const motion = createMotion()
+  const light = {value:0}
+  const scene = new THREE.Scene()
+  const ground = shadow(motion)
+  const camera = new THREE.PerspectiveCamera(21, 1, 0.02, 20)
+  let body = buildBody(await firstLevel(bodyFiles), motion, light)
+  let walk
+  scene.add(body.group, ground, motion.tongue)
+
+  function attachWalk(level) {
+    const next = buildWalk(level, motion)
+    next.group.visible = motion.uniforms.walking.value
+    if (walk) disposeGroup(walk.group)
+    walk = next
+    scene.add(walk.group)
+  }
+
+  // Start upgrades only after an interactive frame. Each layer can finish
+  // independently, sharing the live motion uniforms, camera and eye light.
+  async function upgradeBody() {
+    const next = buildBody({files:await bodyFiles('./'), fraction:1}, motion, light)
+    body.dispose()
+    body = next
+    scene.add(body.group)
+    update()
+  }
+  async function upgradeWalk() {
+    attachWalk({files:await walkFiles('./'), fraction:1})
+    if (motion.uniforms.walking.value) update()
+  }
+  function requestDetails(layer, load) {
+    if (layer.fraction === 1 || layer.requested) return
+    layer.requested = true
+    requestAnimationFrame(() => {
+      load().catch(error => {
+        console.warn('Keeping startup detail', error)
+        // A transient failure shouldn't leave the viewer on the lighter mesh.
+        if (navigator.onLine) setTimeout(retry, 3000)
+        else window.addEventListener('online', retry, {once:true})
+      })
+    })
+    function retry() {
+      load().catch(error => console.warn('Detail retry failed', error))
+    }
+  }
+
+  function render(renderer, { yaw, pitch, height, center }, density = 1, progressive = false) {
+    const { width, height: screen } = renderer.domElement
+    camera.aspect = width / screen
+    const distance = scale * height / (2 * Math.tan(camera.fov * Math.PI / 360))
+    camera.position.setFromSphericalCoords(distance, Math.PI / 2 - pitch, yaw)
+    const walking = motion.uniforms.walking.value
+    const pixelSize = height/screen
+    const refine = progressive && !walking && body.fraction === 1
+    body.prepare(camera, density, pixelSize, refine)
+    if (walk) walk.group.visible = walking
+    if (walking) walk.prepare(density, pixelSize)
     const target = new THREE.Vector3(...center).multiplyScalar(scale)
     camera.position.add(target)
     camera.lookAt(target)
     camera.updateProjectionMatrix()
-    fur.material.uniforms.pixelSize.value = height / screen
-    lightFur.material.uniforms.pixelSize.value = height / screen
-    lightFur.geometry.instanceCount = Math.ceil(total * (progressive ? .012 : density))
     ground.material.uniforms.intensity.value = THREE.MathUtils.smoothstep(pitch, -0.04, 0.09)
     renderer.render(scene, camera)
-    if (progressive && !walking) refine(renderer, height / screen)
+    if (refine) body.refine(renderer, camera, pixelSize)
+    requestDetails(body, upgradeBody)
+    if (walking) requestDetails(walk, upgradeWalk)
   }
   function setLight(state) {
     light.value = {day:1, room:0, night:-1}[state]

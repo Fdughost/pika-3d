@@ -430,7 +430,7 @@ export function attachSurface(mesh, part, uniforms) {
   mesh.frustumCulled = false
 }
 
-export function standingRig(walk, buffer, motion, makeCoat) {
+export function standingRig(walk, buffer, motion, makeCoat, fraction = 1) {
   const coats = []
   for (const mesh of walk.children) {
     const {start, count, origin} = mesh.userData
@@ -452,7 +452,8 @@ export function standingRig(walk, buffer, motion, makeCoat) {
   }
   return density => {
     for (const {coat, count, minimum} of coats) {
-      coat.geometry.instanceCount = Math.ceil(count*Math.max(minimum,density))
+      const amount = Math.min(1, Math.max(minimum,density) / fraction)
+      coat.geometry.instanceCount = Math.ceil(count*amount)
     }
   }
 }
