@@ -395,7 +395,7 @@ function buildWalk({files:[walk, coat], fraction}, motion) {
       mesh.material.uniforms.pixelSize.value = pixelSize
     })
   }
-  return {group, prepare, fraction}
+  return {group, prepare, fraction, dispose:() => disposeGroup(group)}
 }
 
 function buildBody({files:[glb, day, night, buffer, roots, occlusion], fraction}, motion, light) {
@@ -476,10 +476,10 @@ function buildBody({files:[glb, day, night, buffer, roots, occlusion], fraction}
     day.dispose()
     night.dispose()
   }
-  return {group, prepare, refine, fraction, dispose}
+  return {group, prepare, refine, fraction, dispose, eyes:[day, night]}
 }
 
-export async function loadPika(update) {
+export async function loadPika(update, renderer) {
   const motion = createMotion()
   const light = {value:0}
   const scene = new THREE.Scene()
@@ -488,26 +488,52 @@ export async function loadPika(update) {
   let body = buildBody(await firstLevel(bodyFiles), motion, light)
   let walk
   scene.add(body.group, ground, motion.tongue)
+  const retired = []
 
-  function attachWalk(level) {
-    const next = buildWalk(level, motion)
+  // Allow the replacement materials to acquire the old shader programs
+  // before Three.js releases their last reference.
+  function replaceLayer(previous, next) {
+    if (previous) {
+      previous.group.removeFromParent()
+      retired.push(previous)
+    }
+    scene.add(next.group)
+    return next
+  }
+
+  function installWalk(next) {
     next.group.visible = motion.uniforms.walking.value
-    if (walk) disposeGroup(walk.group)
-    walk = next
-    scene.add(walk.group)
+    walk = replaceLayer(walk, next)
+  }
+  function attachWalk(level) {
+    installWalk(buildWalk(level, motion))
+  }
+
+  // Spread full-resolution uploads and mipmap generation over separate frames.
+  async function uploadTextures(layer) {
+    const maps = new Set(layer.eyes)
+    layer.group.traverse(mesh => {
+      if (mesh.material?.map) maps.add(mesh.material.map)
+    })
+    for (const map of maps) {
+      await new Promise(requestAnimationFrame)
+      renderer.initTexture(map)
+    }
+    await new Promise(requestAnimationFrame)
   }
 
   // Start upgrades only after an interactive frame. Each layer can finish
   // independently, sharing the live motion uniforms, camera and eye light.
   async function upgradeBody() {
     const next = buildBody({files:await bodyFiles('./'), fraction:1}, motion, light)
-    body.dispose()
-    body = next
-    scene.add(body.group)
+    await uploadTextures(next)
+    body = replaceLayer(body, next)
     update()
   }
   async function upgradeWalk() {
-    attachWalk({files:await walkFiles('./'), fraction:1})
+    const next = buildWalk({files:await walkFiles('./'), fraction:1}, motion)
+    await uploadTextures(next)
+    installWalk(next)
     if (motion.uniforms.walking.value) update()
   }
   function requestDetails(layer, load) {
@@ -543,6 +569,7 @@ export async function loadPika(update) {
     camera.updateProjectionMatrix()
     ground.material.uniforms.intensity.value = THREE.MathUtils.smoothstep(pitch, -0.04, 0.09)
     renderer.render(scene, camera)
+    while (retired.length) retired.pop().dispose()
     if (refine) body.refine(renderer, camera, pixelSize)
     requestDetails(body, upgradeBody)
     if (walking) requestDetails(walk, upgradeWalk)

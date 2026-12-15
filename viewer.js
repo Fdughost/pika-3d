@@ -190,7 +190,7 @@ async function start() {
   preload.crossOrigin = 'anonymous'
   preload.href = './quick/base.glb'
   document.head.append(preload)
-  const [THREE, { loadPika, loadWalk }] = await Promise.all([import('three'), import('./pika.js?v=10')])
+  const [THREE, { loadPika, loadWalk }] = await Promise.all([import('three'), import('./pika.js?v=11')])
   const renderer = new THREE.WebGLRenderer({canvas, context, alpha:true, antialias:true})
   const extension = context.getExtension('WEBGL_debug_renderer_info')
   const device = extension ? context.getParameter(extension.UNMASKED_RENDERER_WEBGL) : ''
@@ -208,7 +208,7 @@ async function start() {
     return walkRequest
   }
   if (preview.selected === 'walk') fetchWalk()
-  const pika = await loadPika(update)
+  const pika = await loadPika(update, renderer)
   stage.append(canvas)
   const density = software ? .016 : matchMedia('(pointer:coarse)').matches ? .22 : .44
   const idle = get('idle')
