@@ -190,7 +190,7 @@ async function start() {
   preload.crossOrigin = 'anonymous'
   preload.href = './quick/base.glb'
   document.head.append(preload)
-  const [THREE, { loadPika, loadWalk }] = await Promise.all([import('three'), import('./pika.js?v=11')])
+  const [THREE, { loadPika, loadWalk }] = await Promise.all([import('three'), import('./pika.js?v=12')])
   const renderer = new THREE.WebGLRenderer({canvas, context, alpha:true, antialias:true})
   const extension = context.getExtension('WEBGL_debug_renderer_info')
   const device = extension ? context.getParameter(extension.UNMASKED_RENDERER_WEBGL) : ''
@@ -404,7 +404,7 @@ function clipPlayer() {
   }
   let selected = 'loaf'
   const clips = {
-    walk:'./walk.webp?v=8', shake:'./shake.webp?v=8', tail:'./tail.webp?v=8', lick:'./lick.webp?v=8'
+    walk:'./walk.webp?v=12', shake:'./shake.webp?v=8', tail:'./tail.webp?v=8', lick:'./lick.webp?v=8'
   }
   let timer
   const mark = buttons('behaviors', 'action', play)

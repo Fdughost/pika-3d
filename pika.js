@@ -1,6 +1,6 @@
 import * as THREE from 'three'
 import { GLTFLoader } from './lib/GLTFLoader.js'
-import { createMotion, attachSurface, standingRig, poseShader } from './motion.js?v=10'
+import { createMotion, attachSurface, standingRig, poseShader } from './motion.js?v=12'
 
 const scale = 0.00016
 
@@ -65,7 +65,9 @@ function glaze(mask, day, night, light, occlusion) {
           float edge = max(cheek,chin)*(1.-smoothstep(993.,1280.,local.y));
           diffuseColor.rgb = mix(diffuseColor.rgb,vec3(.69,.63,.55),.71*edge);
           float throat = (1.-smoothstep(464.,553.,local.y))*smoothstep(763.,1072.,local.z);
-          diffuseColor.rgb *= 1.-.42*throat;
+          diffuseColor.rgb *= 1.-.14*throat;
+          float rim = (1.-smoothstep(476.,610.,local.y))*smoothstep(292.,460.,abs(local.x));
+          diffuseColor.rgb *= 1.-.23*rim;
         }
         vec2 eye = vec2(local.x - sign(local.x)*205., local.y - 922.);
         vec2 strip = (vMapUv * vec2(3584.,1280.) - vec2(1280.,384.)) / vec2(1024.,512.);
@@ -204,9 +206,14 @@ function makeFur(buffer, roots, uniforms, segments = 4, offset = 0, count = buff
           // Jaw roots stay on the skull. Tips slide against the moving
           // mantle and trail the turn instead of rotating through the neck.
           vec3 rest = point/16.+origin;
-          float contact = t*t*(1.-smoothstep(1240.,1790.,rest.z));
-          vec3 shoulder = rest+spineShift(rest);
-          p += .64*contact*(shoulder-p);
+          float contact = t*t*(1.-smoothstep(1160.,1680.,rest.z));
+          vec3 shoulder = rest+spineShift(rest)+bladeShift(rest);
+          p += .58*contact*(shoulder-p);
+          // Separate the loaded side from the lifted side of the ruff.
+          float cheek = smoothstep(134.,426.,abs(rest.x));
+          float load = mix(scapula.x,scapula.z,smoothstep(-217.,217.,rest.x));
+          drift.x += .91*cheek*load*sign(rest.x);
+          drift.y += 1.5*cheek*load;
           drift.x -= 12.*cos(walkBeat-.48);
           drift.y += 8.*sin(2.*walkBeat-.74);
         }
@@ -225,9 +232,10 @@ function makeFur(buffer, roots, uniforms, segments = 4, offset = 0, count = buff
         // when subsampling the moving coat.
         width *= coverage;
         // Keep the short chin hairs fine when rendering sparse, wider bundles.
+        float chin = 0.;
         if (walking && (part == 1. || part == 6.)) {
           vec3 jawLocal = neckLocal(p/.00016);
-          float chin = smoothstep(56.,316.,jawLocal.z)*(1.-smoothstep(-382.,-290.,jawLocal.y));
+          chin = smoothstep(56.,316.,jawLocal.z)*(1.-smoothstep(-397.,-324.,jawLocal.y));
           width *= 1.-.43*chin;
         }
         float actual = max(width, pixelSize * 0.49);
@@ -236,12 +244,24 @@ function makeFur(buffer, roots, uniforms, segments = 4, offset = 0, count = buff
         // The soft undercoat in the bib scatters more light than the guard hairs.
         float bib = smoothstep(12500.,20000.,root.z)*(1.-smoothstep(7200.,11000.,root.y));
         float opacity = mix(.77,mix(.32,.18,bib),fine);
-        vec3 lit = tint.rgb * illuminate(p/.00016, shape.xyz/127., part);
+        vec3 light = illuminate(p/.00016, shape.xyz/127., part);
+        // Lift the original resting-pose occlusion on the exposed jaw.
+        vec3 jawTint = max(tint.rgb,vec3(.69,.64,.59));
+        vec3 lit = mix(tint.rgb,jawTint,chin)*light;
         if (part == 3. || part == 6.) {
           // Contact shadow on the moving ruff measured from the lower jaw.
           vec3 jaw = (neckPose*vec4(0.,1347.,1830.,1.)).xyz;
-          vec3 gap = (p/.00016-jaw)/vec3(395.,169.,620.);
-          lit *= 1.-.253*exp(-dot(gap,gap));
+          vec3 gap = (p/.00016-jaw)/vec3(310.,220.,510.);
+          // Adjacent locks share diffuse bounce from the pale undercoat.
+          // Limit dark streaks when a single ribbon represents many hairs.
+          vec3 local = neckLocal(p/.00016);
+          float throat = (1.-smoothstep(-450.,-305.,local.y))*
+                         (1.-smoothstep(360.,590.,local.z))*smoothstep(-782.,-380.,local.z);
+          float ruff = max(collarWeight(local),throat);
+          float sparse = smoothstep(2.,5.,coverage);
+          vec3 bounce = vec3(.78,.735,.69)*light;
+          lit = mix(lit,bounce,ruff*(.22+.44*sparse));
+          lit *= 1.-.22*exp(-dot(gap,gap));
         }
         color = vec4(lit * (0.91 + 0.17 * t), opacity*min(1.,1.04*width/actual));
         gl_Position = projectionMatrix * eye;
@@ -345,7 +365,7 @@ function makeDraftIndices(scene) {
 const quickFraction = .05
 
 function walkFiles(path) {
-  return Promise.all([new GLTFLoader().loadAsync(path+'walk.glb'), binary(path+'walk.bin')])
+  return Promise.all([new GLTFLoader().loadAsync(path+'walk.glb?v=12'), binary(path+'walk.bin?v=12')])
 }
 
 function bodyFiles(path) {

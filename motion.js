@@ -9,8 +9,8 @@ const portrait = new THREE.Quaternion().setFromEuler(new THREE.Euler(-.105, .492
 // inside these functions are in sculpt units, before the conversion to metres.
 export const poseShader = `
   uniform mat4 headPose, neckPose;
-  uniform vec4 stride, jointsYZ, limbTravel;
-  uniform vec3 bodyShift, hipShift;
+  uniform vec4 stride, jointsYZ, limbTravel, scapula;
+  uniform vec3 bodyShift, hipShift, neckBend;
   uniform float clockTime, breeze, walkBeat, follow, breath;
   uniform vec3 tailOffsets[17];
   uniform bool walking;
@@ -22,8 +22,12 @@ export const poseShader = `
   }
 
   float collarWeight(vec3 local) {
-    float across = smoothstep(-785.,-555.,local.z)*(1.-smoothstep(-122.,146.,local.z));
-    return across*smoothstep(-735.,-466.,local.y)*(1.-smoothstep(171.,356.,local.y));
+    float across = smoothstep(-806.,-587.,local.z)*(1.-smoothstep(85.,280.,local.z));
+    return across*smoothstep(-800.,-485.,local.y)*(1.-smoothstep(171.,356.,local.y));
+  }
+
+  float neckWeight(vec3 p) {
+    return smoothstep(810.,1550.,p.z+.39*(p.y-1590.));
   }
 
   // A distant sun and a warmer nearby bulb. Apply in display space so that
@@ -33,7 +37,7 @@ export const poseShader = `
     vec3 N = part == 1. ? mat3(headPose)*normalAtRoot : normalAtRoot;
     if (part == 6.) N = mat3(neckPose)*normalAtRoot;
     if (part == 3.) {
-      float amount = smoothstep(668.,1460.,p.z+.55*(p.y-1590.));
+      float amount = neckWeight(p);
       N = normalize(mix(N,mat3(neckPose)*N,amount));
     }
     // The ruff forms a continuous coat across the two underlying surfaces.
@@ -70,20 +74,33 @@ export const poseShader = `
     return translation;
   }
 
+  // The blade slides over the rib cage. Keep the withers close to the
+  // midline and let the lower end travel farther with the upper arm.
+  vec3 bladeShift(vec3 p) {
+    vec2 slide = mix(scapula.xy, scapula.zw, smoothstep(-240.,240.,p.x));
+    float edge = smoothstep(38.,260.,abs(p.x));
+    float reach = 1.-smoothstep(100.,537.,abs(p.z-875.+.43*(p.y-1360.)));
+    float blade = edge*reach*smoothstep(766.,1280.,p.y);
+    float top = smoothstep(1360.,1810.,p.y);
+    return blade*vec3(sign(p.x)*.42*slide.x,slide.x*(1.+1.8*top),slide.y*(1.-.86*top));
+  }
+
   float skinWeight(float low, float high, float y) {
     float t = clamp((y-low)/(high-low), 0., 1.);
     return mix(t, smoothstep(0., 1., t), .31);
   }
 
-  float neckWeight(vec3 p) {
-    return smoothstep(668.,1460.,p.z+.55*(p.y-1590.));
-  }
-
   // Ease the tucked skull into the raised nape, including the jaw coat.
   vec3 settleNape(vec3 p) {
     vec3 local = neckLocal(p);
-    float rear = (1.-smoothstep(-567.,-192.,local.z))*smoothstep(-41.,250.,local.y);
-    return p-mat3(neckPose)*vec3(0.,116.,-48.)*rear;
+    float rear = 1.-smoothstep(-578.,-106.,local.z);
+    float nape = rear*smoothstep(-177.,335.,local.y);
+    float cheek = (1.-smoothstep(-350.,254.,local.z))*smoothstep(74.,510.,abs(local.x));
+    float throat = (1.-smoothstep(-412.,-165.,local.y))*(1.-smoothstep(-62.,348.,local.z));
+    // Tuck the underside of the mandible into the throat. Compress the
+    // back of the skull smoothly into the line of the upper neck.
+    vec3 taper = vec3(.21*local.x*cheek,223.*nape+61.*throat,-99.*rear);
+    return p-mat3(neckPose)*taper;
   }
 
   vec3 deform(vec3 p, float part) {
@@ -110,7 +127,10 @@ export const poseShader = `
     if (part == 6.) return settleNape((neckPose*vec4(p,1.)).xyz);
     if (part == 3.) {
       vec3 cranial = (neckPose*vec4(p,1.)).xyz;
-      return mix(p+spineShift(p),cranial,neckWeight(p));
+      float neck = neckWeight(p);
+      vec3 bridge = mix(p+spineShift(p)+bladeShift(p),cranial,neck);
+      // Flexion in the middle of the neck fades at the skull and sternum.
+      return bridge + (4.*neck*(1.-neck))*neckBend;
     }
     if (part == 4.) {
       float end = smoothstep(1350.,2180.,-p.z);
@@ -125,6 +145,7 @@ export const poseShader = `
     if (part == 5.) {
       bool fore = p.z > 0.;
       vec3 torso = spineShift(p);
+      if (fore) torso += bladeShift(p);
       vec3 displacement = mix(stride.xyz, torso, smoothstep(100.,1360.,p.y));
       displacement.yz = mix(stride.yz, jointsYZ.xy, skinWeight(100.,420.,p.y));
       displacement.yz = mix(displacement.yz, jointsYZ.zw, skinWeight(420.,750.,p.y));
@@ -177,7 +198,9 @@ function solveLeg(foot, torso, hind, side, joints) {
   const hockY = hind ? ankleY + Math.sqrt(365**2 - (hockZ-ankleZ)**2) : ankleY
   const y = hind ? hockY : ankleY
   const z = hind ? hockZ : ankleZ
-  const dy = 1360 + torso.y + side*260*torso.x*.00135 - y
+  // Apply the same roll weight as spineShift at the shoulder/hip ring.
+  const roll = torso.x*.00135*THREE.MathUtils.smoothstep(1360,700,1530)
+  const dy = 1360 + torso.y + side*260*roll - y
   const dz = (hind ? -963 : 872) + torso.z - z
   const reach = Math.hypot(dy, dz)
   const lower = hind ? 394 : 686
@@ -285,6 +308,8 @@ export function createMotion() {
     hipShift: {value:new THREE.Vector3()},
     stride: {value:new THREE.Vector4()},
     limbTravel: {value:new THREE.Vector4()},
+    scapula: {value:new THREE.Vector4()},
+    neckBend: {value:new THREE.Vector3()},
     walking: {value:false},
     clockTime: {value:0},
     breeze: {value:0},
@@ -295,6 +320,7 @@ export function createMotion() {
     lamp: {value:0},
     source: {value:new THREE.Vector3()}
   }
+  const shoulder = new THREE.Vector3()
   const feet = Array.from({length:4}, () => new THREE.Vector4())
   const joints = Array.from({length:4}, () => new THREE.Vector4())
   const offset = new THREE.Vector3()
@@ -345,12 +371,27 @@ export function createMotion() {
         const hind = i >= 2
         const side = i%2 === 0 ? -1 : 1
         step(phase, hind, side, feet[i])
-        solveLeg(feet[i], hind ? uniforms.hipShift.value : body, hind, side, joints[i])
+        if (!hind) {
+          // Mid-stance at .30, mid-swing at .80. Pass the same shoulder
+          // excursion to the leg solver and the skin on either side.
+          const lift = side*17*Math.cos(beat-.30*tau)
+          const slide = .21*feet[i].z
+          uniforms.scapula.value.setComponent(2*i, lift)
+          uniforms.scapula.value.setComponent(2*i+1, slide)
+          shoulder.copy(uniforms.hipShift.value).lerp(body,THREE.MathUtils.smoothstep(872,-940,900))
+          shoulder.y += lift
+          shoulder.z += slide
+        }
+        solveLeg(feet[i], hind ? uniforms.hipShift.value : shoulder, hind, side, joints[i])
         uniforms.limbTravel.value.setComponent(i,joints[i].w)
       }
-      neckPosition.set(19*Math.sin(beat-.58), 1760-15*Math.cos(2*beat-.87), 1580+23*Math.sin(2*beat-.35))
+      // Vertical motion and pitch repeat twice per stride. The head crests
+      // late in each forelimb swing, then the nose tilts upwards.
+      const nod = 2*beat - 1.26
+      uniforms.neckBend.value.set(12*Math.sin(beat-.39), -12*Math.cos(2*beat-.8), 0)
+      neckPosition.set(28*Math.sin(beat-.58), 1800-36*Math.cos(nod), 1665+23*Math.sin(2*beat-.35))
       offset.copy(neckPosition).multiplyScalar(scale)
-      rotation.setFromEuler(new THREE.Euler(.115+.028*Math.cos(2*beat-.7), .08+.047*Math.sin(beat-.4), .026*Math.sin(beat-.83), 'ZYX'))
+      rotation.setFromEuler(new THREE.Euler(.139+.026*Math.cos(nod-1.05), .08+.047*Math.sin(beat-.4), .026*Math.sin(beat-.83), 'ZYX'))
       uniforms.neckPose.value.compose(neckPosition,rotation,unit).multiply(neckOrigin)
       rotation.multiply(inversePortrait)
       uniforms.follow.value = -.17*Math.cos(beat-.54)
@@ -407,7 +448,7 @@ export function attachSurface(mesh, part, uniforms) {
   material.onBeforeCompile = shader => {
     previous.call(material, shader)
     Object.assign(shader.uniforms, uniforms)
-    const coat = 'varying vec3 exposure; varying float collar;\n'
+    const coat = 'varying vec3 exposure; varying float collar; varying float underJaw;\n'
     shader.vertexShader = poseShader + coat +
       (whiskers ? 'attribute float tip;\n' : '') + shader.vertexShader.replace(
       '#include <project_vertex>', `
@@ -415,14 +456,21 @@ export function attachSurface(mesh, part, uniforms) {
         ${whiskers ? 'p += tip*tip*(98.*gust(p)+follow*vec3(29.,-12.,-13.));' : ''}
         transformed = p*.00016;
         exposure = illuminate(p,normal,${part}.);
-        collar = walking && (${part}. == 1. || ${part}. == 3.)
-          ? collarWeight(neckLocal(p)) : 0.;
+        collar = 0.;
+        underJaw = 0.;
+        if (walking && (${part}. == 1. || ${part}. == 3.)) {
+          vec3 jaw = neckLocal(p);
+          collar = collarWeight(jaw);
+          float underside = 1.-smoothstep(-394.,-322.,jaw.y);
+          underJaw = underside*smoothstep(-436.,22.,jaw.z)*(1.-smoothstep(477.,596.,jaw.z));
+        }
         #include <project_vertex>
       `
     )
     shader.fragmentShader = coat + shader.fragmentShader.replace(
       '#include <opaque_fragment>', `
         outgoingLight = mix(outgoingLight,vec3(.598,.545,.493),.73*collar);
+        outgoingLight = mix(outgoingLight,vec3(.403,.354,.316),underJaw*.94);
         outgoingLight *= pow(exposure,vec3(2.2));
         #include <opaque_fragment>`
     )
